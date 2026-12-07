@@ -49,8 +49,12 @@ final class PxcConnection: @unchecked Sendable {
         static let heartbeat: UInt32 = 0x70000000
         static let probe: UInt32 = 0x70000010
         static let probeAck: UInt32 = 0x70000011
+        /// 车把按键：`{"code":ECBtnCode,"type":ECBtnEventType}`。
+        static let handlebarKey: UInt32 = 0x10350
 
         static let configCapture: UInt16 = 16
+        /// 仪表屏触摸帧（实测 18 字节，收到即用，从不回包）。
+        static let touch: UInt16 = 32
         static let getVersion: UInt16 = 48
         static let mediaHeartbeat: UInt16 = 64
         static let configExtend: UInt16 = 96
@@ -92,12 +96,29 @@ final class PxcConnection: @unchecked Sendable {
     private var negotiated = MediaSize(width: 800, height: 384, fps: 30)
     private var framesSent = 0
 
+    /// 仪表触控 → CarPlay HID（归一化 0…1 坐标 + 触点槽位）。
+    private let onTouch: ((Double, Double, Int) -> Void)?
+    private let onTouchEnd: (() -> Void)?
+    /// 车把按键 → CarPlay HID。
+    private let onInput: ((ZeehoInputEvent) -> Void)?
+
+    /// 触摸状态只在 `touchQueue` 上读写，避免和媒体线程抢锁。
+    private let touchQueue = DispatchQueue(label: "CarWithin.pxc.touch")
+    private var touchHeld = false
+    private var touchLast: (x: Double, y: Double, slot: Int)?
+    private var touchWatchdog: DispatchWorkItem?
+    private var touchFrames = 0
+    private var unknownControlFrames = 0
+
     init(localIP: String, targetIP: String, phone: TailingPhoneInfo, dashboard: String,
          identityProvider: @escaping () throws -> TailingIdentity = TailingIdentity.load,
          discoversEasyConn: Bool = false,
          variant: Variant = .standard,
          acknowledgesInstrumentLog: Bool = false,
          packageOverride: String? = nil,
+         onTouch: ((Double, Double, Int) -> Void)? = nil,
+         onTouchEnd: (() -> Void)? = nil,
+         onInput: ((ZeehoInputEvent) -> Void)? = nil,
          log: @escaping (String) -> Void) {
         self.packageOverride = packageOverride
         self.discoversEasyConn = discoversEasyConn
@@ -108,6 +129,9 @@ final class PxcConnection: @unchecked Sendable {
         self.phone = phone
         self.dashboard = dashboard
         self.identityProvider = identityProvider
+        self.onTouch = onTouch
+        self.onTouchEnd = onTouchEnd
+        self.onInput = onInput
         self.log = log
         #if canImport(OpenCfMotoCore)
         if variant == .easyConnLegacy {
@@ -210,7 +234,14 @@ final class PxcConnection: @unchecked Sendable {
                 targetIP = endpoint.address; probePort = endpoint.port; discoveryPackage = endpoint.package
                 log("EasyConn mDNS：\(endpoint.address):\(endpoint.port)，\(endpoint.package)")
             } else {
-                if targetIP.isEmpty { targetIP = Self.gateway(for: localIP) ?? "" }
+                // 这台 ECARX 车机（钱江赛 421 等）的仪表地址由 DHCP 下发，整车断电重启后会变
+                // （实测 192.168.43.133 → .46 → .88），而 `gateway(for:)` 只适用于春风式「末位改 1」。
+                // 监听开始前先确认一遍地址：连不上就扫同网段的 10930。
+                if scansForDashboardAddress {
+                    targetIP = resolveDashboardAddress(initial: targetIP)
+                } else if targetIP.isEmpty {
+                    targetIP = Self.gateway(for: localIP) ?? ""
+                }
                 log("EasyConn 未发现 mDNS，尝试用户地址/网关的 10930 完整握手；失败不会视为已找到仪表")
             }
             guard !targetIP.isEmpty, targetIP != localIP else { throw TailingError.protocolFailure("未找到仪表地址") }
@@ -274,6 +305,71 @@ final class PxcConnection: @unchecked Sendable {
             }
         }
         throw lastError ?? TailingError.timeout("探测仪表")
+    }
+
+    // MARK: - 仪表地址自动发现
+
+    /// 仪表地址由车机 DHCP 下发、每次上电都可能变的档位，连不上时允许扫子网。
+    private var scansForDashboardAddress: Bool {
+        variant == .qj600RS || variant == .yilianTravel
+    }
+
+    /// 用户填的地址连不上就扫同网段，避免每次整车重启都要手改 IP。
+    private func resolveDashboardAddress(initial: String) -> String {
+        if !initial.isEmpty, Self.canConnect(localIP: localIP, remoteIP: initial, port: probePort, timeout: 1.5) {
+            return initial
+        }
+        if !initial.isEmpty { log("\(dashboard) \(initial):\(probePort) 连不上，开始扫描子网找仪表") }
+        log("\(dashboard) 正在扫描同网段 10930 找仪表…")
+        if let found = Self.scanDashboard(localIP: localIP, port: probePort,
+                                          excluding: initial.isEmpty ? [] : [initial]) {
+            log("\(dashboard) 子网扫描发现仪表：\(found):\(probePort)")
+            return found
+        }
+        guard initial.isEmpty else { return initial }
+        let fallback = Self.gateway(for: localIP) ?? ""
+        if !fallback.isEmpty { log("\(dashboard) 扫描未找到仪表，回退网关地址 \(fallback)") }
+        return fallback
+    }
+
+    /// 单个地址的一次 TCP 连接探测（不握手，只看端口通不通）。
+    static func canConnect(localIP: String, remoteIP: String, port: UInt16, timeout: TimeInterval) -> Bool {
+        guard let socket = try? TailingSocket.create() else { return false }
+        defer { socket.close() }
+        do {
+            try socket.connect(localIP: localIP, remoteIP: remoteIP, port: port, timeout: timeout)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// 并发扫同一 /24 的 10930，返回第一个连得上的地址。
+    static func scanDashboard(localIP: String, port: UInt16, excluding: [String] = []) -> String? {
+        let parts = localIP.split(separator: ".").map(String.init)
+        guard parts.count == 4, Int(parts[2]) != nil else { return nil }
+        let prefix = parts.prefix(3).joined(separator: ".")
+        let state = PxcScanState()
+        let slots = DispatchSemaphore(value: 32)
+        let group = DispatchGroup()
+        for host in 1...254 {
+            let address = "\(prefix).\(host)"
+            guard address != localIP, !excluding.contains(address) else { continue }
+            slots.wait()
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { slots.signal(); group.leave() }
+                guard state.found == nil else { return }
+                guard PxcConnection.canConnect(localIP: localIP, remoteIP: address, port: port, timeout: 0.4) else { return }
+                state.record(address)
+            }
+        }
+        _ = group.wait(timeout: .now() + .seconds(6))
+        return state.found
+    }
+
+    static func hex(_ data: Data) -> String {
+        data.prefix(32).map { String(format: "%02x", $0) }.joined(separator: " ")
     }
 
     private func exchangeProbe(on socket: TailingSocket, attempt: Int, deadline: Date? = nil) throws {
@@ -443,6 +539,21 @@ final class PxcConnection: @unchecked Sendable {
         case Command.queryTime where variant == .ns125la:
             log("\(dashboard) 仪表请求同步时间")
             try reply(socket, request, payload: try Self.queryTimeReply())
+        case Command.handlebarKey:
+            // 车机把车把按键转成 EasyConn 的 ECBtnCode 事件发上来：{"code":…,"type":…}。
+            // 解析后交给 CarPlay HID，并按原有通用确认规则回 0x10351（不确认仪表会重发）。
+            if let button = ZeehoInputParsing.parseButton(request.payload) {
+                log(String(format: "\(dashboard) 车把按键 %@（0x%04X）%@",
+                           ZeehoButtonCode.name(button.code), button.code,
+                           ZeehoKeyEventType.name(button.type)))
+                onInput?(.button(code: button.code, type: button.type))
+            } else {
+                log(String(format: "\(dashboard) 0x10350 按键帧未识别（%d 字节）：%@",
+                           request.payload.count, Self.hex(request.payload)))
+            }
+            if Self.needsGenericAck(request.command) {
+                try reply(socket, request, payload: Data())
+            }
         case Command.heartbeat:
             try reply(socket, request, payload: Data())
         case Command.phoneCapabilities where variant.usesWakeProbe,
@@ -461,8 +572,13 @@ final class PxcConnection: @unchecked Sendable {
         case 0x107a0 where variant == .ufr150vvl, 0x10630 where variant == .ufr150vvl:
             try reply(socket, request, payload: Data())
         default:
+            unknownControlFrames += 1
             log(String(format: "\(dashboard) 控制通道未命名命令 0x%08x（%d 字节）",
                        request.command, request.payload.count))
+            // 前 60 条未命名命令带上前 32 字节，方便判断车把按键/方向盘按键走的是哪条命令。
+            if unknownControlFrames <= 60, !request.payload.isEmpty {
+                log(String(format: "\(dashboard)   0x%08x 载荷：%@", request.command, Self.hex(request.payload)))
+            }
             if (variant == .ns125la || variant == .ns150gx25 || variant == .qj600RS || variant == .yilianTravel), Self.needsGenericAck(request.command) {
                 try reply(socket, request, payload: Data())
                 log(String(format: "\(dashboard) → 已回 0x%08x", request.command &+ 1))
@@ -680,10 +796,77 @@ final class PxcConnection: @unchecked Sendable {
             pendingFrameRequests = variant.respondsToEveryPull ? pendingFrameRequests + 1 : 1
             condition.broadcast()
             condition.unlock()
+        case Command.touch:
+            // 仪表屏触摸：60 Hz 连续上报、从不回包，收到即转 CarPlay HID。
+            handleTouch(request.payload, port: port)
         default:
             log(String(format: "\(dashboard) 媒体通道 TCP%d 未命名命令 %d（%d 字节）",
                        Int(port), Int(request.command), request.payload.count))
         }
+    }
+
+    // MARK: - 仪表触控
+
+    /// 触摸帧布局沿用 OpenCfMotoCore 的 `PxcTouchFrame`：小端 u16 action @0、x @2、y @4、pointer @6，
+    /// 2=按下、3=移动、1=抬起，其它值丢弃。实测这台车在 10921 上发 18 字节帧、16 ms 间隔。
+    static func decodeDashTouch(_ body: Data) -> (action: Int, x: Int, y: Int, pointer: Int)? {
+        let bytes = [UInt8](body)
+        guard bytes.count >= 8 else { return nil }
+        func u16(_ index: Int) -> Int { Int(bytes[index]) | (Int(bytes[index + 1]) << 8) }
+        let action = u16(0)
+        guard action == 1 || action == 2 || action == 3 else { return nil }
+        return (action, u16(2), u16(4), u16(6) & 1)
+    }
+
+    private func handleTouch(_ body: Data, port: UInt16) {
+        touchFrames += 1
+        guard let frame = Self.decodeDashTouch(body) else {
+            if touchFrames <= 5 {
+                log(String(format: "\(dashboard) 触摸帧无法解析（%d 字节）：%@", body.count, Self.hex(body)))
+            }
+            return
+        }
+        let canvas = mediaSize
+        guard canvas.width > 0, canvas.height > 0 else { return }
+        if touchFrames <= 5 {
+            log("\(dashboard) 触摸帧 #\(touchFrames)：action=\(frame.action) x=\(frame.x) y=\(frame.y) pointer=\(frame.pointer)（画布 \(canvas.width)×\(canvas.height)）")
+        }
+        let x = min(max(Double(frame.x) / Double(canvas.width), 0), 1)
+        let y = min(max(Double(frame.y) / Double(canvas.height), 0), 1)
+        touchQueue.async { [weak self] in
+            guard let self else { return }
+            switch frame.action {
+            case 2, 3:
+                if self.touchHeld, let last = self.touchLast, last.slot == frame.pointer,
+                   abs(last.x - x) < 0.0008, abs(last.y - y) < 0.0008 {
+                    // 手指按住不动时仪表仍以 60 Hz 重发同一坐标，丢掉重复帧。
+                    self.armTouchWatchdog()
+                    return
+                }
+                self.touchHeld = true
+                self.touchLast = (x, y, frame.pointer)
+                self.onTouch?(x, y, frame.pointer)
+            default:
+                guard self.touchHeld else { return }
+                self.touchHeld = false
+                self.touchLast = nil
+                self.onTouchEnd?()
+            }
+            self.armTouchWatchdog()
+        }
+    }
+
+    /// 仪表偶尔会漏发抬起帧；600 ms 没有新触摸就自己补一次抬起，避免 CarPlay 触点卡住。
+    private func armTouchWatchdog() {
+        touchWatchdog?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.touchHeld else { return }
+            self.touchHeld = false
+            self.touchLast = nil
+            self.onTouchEnd?()
+        }
+        touchWatchdog = item
+        touchQueue.asyncAfter(deadline: .now() + 0.6, execute: item)
     }
 
     // MARK: - 逐帧发送
@@ -804,5 +987,21 @@ final class PxcConnection: @unchecked Sendable {
         condition.broadcast()
         condition.unlock()
         sockets.forEach { $0.close() }
+    }
+}
+
+/// 并发扫描时共享的「第一个找到的仪表地址」。
+private final class PxcScanState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var address: String?
+
+    var found: String? {
+        lock.lock(); defer { lock.unlock() }
+        return address
+    }
+
+    func record(_ candidate: String) {
+        lock.lock(); defer { lock.unlock() }
+        if address == nil { address = candidate }
     }
 }

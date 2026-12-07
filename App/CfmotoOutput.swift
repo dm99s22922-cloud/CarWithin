@@ -58,12 +58,16 @@ final class CfmotoOutput {
     func start(localAddress: String, targetAddress: String, phone: TailingPhoneInfo, profile: CfmotoProfile,
                onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
                requestKeyframe: @escaping () -> Void, onGiveUp: (() -> Void)? = nil,
-               onReconnected: ((String) -> Void)? = nil) {
+               onReconnected: ((String) -> Void)? = nil,
+               onTouch: ((Double, Double, Int) -> Void)? = nil,
+               onTouchEnd: (() -> Void)? = nil,
+               onInput: ((ZeehoInputEvent) -> Void)? = nil) {
         stop()
         let next = Session(queue: queue, localAddress: localAddress, targetAddress: targetAddress,
                            phone: phone, profile: profile,
                            onState: onState, onLog: onLog, requestKeyframe: requestKeyframe, onGiveUp: onGiveUp,
-                           onReconnected: onReconnected)
+                           onReconnected: onReconnected,
+                           onTouch: onTouch, onTouchEnd: onTouchEnd, onInput: onInput)
         session = next
         next.start()
     }
@@ -88,6 +92,9 @@ final class CfmotoOutput {
         let requestKeyframe: () -> Void
         let onGiveUp: (() -> Void)?
         let onReconnected: ((String) -> Void)?
+        let onTouch: ((Double, Double, Int) -> Void)?
+        let onTouchEnd: (() -> Void)?
+        let onInput: ((ZeehoInputEvent) -> Void)?
         private let lock = NSLock()
         private var cancelled = false
         private var acceptingFrames = true
@@ -127,7 +134,10 @@ final class CfmotoOutput {
         init(queue: DispatchQueue, localAddress: String, targetAddress: String, phone: TailingPhoneInfo,
              profile: CfmotoProfile, onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
              requestKeyframe: @escaping () -> Void, onGiveUp: (() -> Void)?,
-             onReconnected: ((String) -> Void)?) {
+             onReconnected: ((String) -> Void)?,
+             onTouch: ((Double, Double, Int) -> Void)? = nil,
+             onTouchEnd: (() -> Void)? = nil,
+             onInput: ((ZeehoInputEvent) -> Void)? = nil) {
             self.queue = queue
             self.localAddress = localAddress
             self.targetAddress = targetAddress
@@ -142,6 +152,9 @@ final class CfmotoOutput {
             self.requestKeyframe = requestKeyframe
             self.onGiveUp = onGiveUp
             self.onReconnected = onReconnected
+            self.onTouch = onTouch
+            self.onTouchEnd = onTouchEnd
+            self.onInput = onInput
         }
 
         func start() {
@@ -185,7 +198,9 @@ final class CfmotoOutput {
                                              discoversEasyConn: profile.discoversEasyConn,
                                              variant: profile.pxcVariant,
                                              acknowledgesInstrumentLog: profile.acknowledgesInstrumentLog,
-                                             packageOverride: profile.packageOverride, log: onLog)
+                                             packageOverride: profile.packageOverride,
+                                             onTouch: onTouch, onTouchEnd: onTouchEnd, onInput: onInput,
+                                             log: onLog)
                     guard installConnection(conn) else { break }
                     do {
                         try conn.start()

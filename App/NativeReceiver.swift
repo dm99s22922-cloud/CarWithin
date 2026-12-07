@@ -266,7 +266,17 @@ final class NativeReceiver {
                         }
                     } : nil
                     self.motorcyclePXC.start(localAddress: configuration.address, targetAddress: address, phone: phone,
-                        profile: profile.pxcProfile, onState: state, onLog: log, requestKeyframe: keyframe, onGiveUp: onGiveUp)
+                        profile: profile.pxcProfile, onState: state, onLog: log, requestKeyframe: keyframe, onGiveUp: onGiveUp,
+                        onTouch: { [weak self] x, y, slot in
+                            // 仪表屏触控：归一化坐标直接进 CarPlay HID 触摸槽位。
+                            self?.touches(source: "pxc", [TouchPoint(id: slot, x: x, y: y)])
+                        },
+                        onTouchEnd: { [weak self] in
+                            self?.touches(source: "pxc", [])
+                        },
+                        onInput: { [weak self, token = generation] event in
+                            self?.handleZeehoInput(event, generation: token)
+                        })
                 } else if profile.transport == .kove450RRH264 {
                     // Connect this push sender only when an authenticated video source exists.
                     let token = self.koveVideoSource.currentRevision
