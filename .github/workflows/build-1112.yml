@@ -1,0 +1,28 @@
+name: b1112
+on: workflow_dispatch
+jobs:
+  b:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          curl -sL --retry 5 -o s.tgz https://github.com/xmz28/CarWithin/releases/download/v1.1.1/CarWithin-1.1.1-source.tar.gz
+          tar -xzf s.tgz
+      - name: patch
+        working-directory: CarWithin-1.1.1
+        run: |
+          perl -0pi -e 's/                logInput\(String\(format: /                try replyControl(socket, request, payload: Data())\n                logInput(String(format: /' App/TailingConnection.swift
+          grep -c "try replyControl(socket, request, payload: Data())" App/TailingConnection.swift
+          perl -0pi -e 's/config\.zeehoHandlebarInput = outputMode == \.zeehoAE6/config.zeehoHandlebarInput = outputMode == .zeehoAE6 || outputMode == .qjSaisai450/' App/ReceiverViewController.swift
+          grep -n "zeehoHandlebarInput =" App/ReceiverViewController.swift
+      - working-directory: CarWithin-1.1.1
+        run: |
+          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit -configuration Release -sdk iphoneos -derivedDataPath b CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" build
+      - run: |
+          mkdir -p o/Payload
+          cp -R CarWithin-1.1.1/b/Build/Products/Release-iphoneos/TDSCarKit.app o/Payload/
+          cd o && zip -qry ../cw1112.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cw1112
+          path: cw1112.ipa
